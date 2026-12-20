@@ -1,8 +1,10 @@
 const { Telegraf, Markup, session } = require('telegraf');
 const axios = require('axios');
 const jwt = require('jsonwebtoken');
+const fs = require('fs');
 const path = require('path');
-const { users, scheduleSave } = require('../lib/store');
+const { setTimeout: delay } = require('node:timers/promises');
+const { DATA_FILE, users, scheduleSave } = require('../lib/store');
 const { JobQueue } = require('../lib/jobQueue');
 const { generatePdf } = require('./pdf');
 const { PACKAGES, DOCUMENT_PRICES, PRICE_LABELS } = require('../routes/payments-shared');
@@ -17,6 +19,10 @@ bot.use(async (ctx, next) => {
 
 const MIN_TOPUP_USD = 35;
 const MAX_TOPUP_USD = 10000;
+const BROADCAST_RECEIPTS_DIR = `${DATA_FILE}.broadcasts`;
+const BROADCAST_RECEIPT_RETENTION_SECONDS = 48 * 60 * 60;
+const BROADCAST_SEND_TIMEOUT_MS = 10_000;
+let broadcastRunning = false;
 const TOPUP_CURRENCIES = [
   { label: 'BTC', value: 'btc' },
   { label: 'ETH', value: 'eth' },
@@ -1519,6 +1525,69 @@ async function tgUsersCommand(ctx) {
   await ctx.reply(`Telegram users\n\n${lines.join('\n')}${suffix}`);
 }
 
+function claimBroadcast(ctx) {
+  const updateId = ctx.update.update_id;
+  const botId = ctx.botInfo.id;
+  const messageDate = ctx.message.date;
+  if (![updateId, botId, messageDate].every(Number.isSafeInteger)) {
+    throw new Error('Invalid Telegram broadcast update');
+  }
+
+  // Telegram retains pending updates for up to 24 hours.
+  const cutoff = Math.floor(Date.now() / 1000) - BROADCAST_RECEIPT_RETENTION_SECONDS;
+  if (messageDate < cutoff) return false;
+
+  fs.mkdirSync(BROADCAST_RECEIPTS_DIR, { recursive: true });
+  try {
+    // Creating the receipt atomically also protects against a replay after restart.
+    fs.mkdirSync(path.join(BROADCAST_RECEIPTS_DIR, `${messageDate}-${botId}-${updateId}`));
+  } catch (err) {
+    if (err.code === 'EEXIST') return false;
+    throw err;
+  }
+
+  try {
+    for (const name of fs.readdirSync(BROADCAST_RECEIPTS_DIR)) {
+      const match = /^(\d+)-\d+-\d+$/.exec(name);
+      if (match && Number(match[1]) < cutoff) {
+        fs.rmdirSync(path.join(BROADCAST_RECEIPTS_DIR, name));
+      }
+    }
+  } catch (err) {
+    console.error('Could not clean up broadcast receipts:', err.message);
+  }
+  return true;
+}
+
+function sendBroadcastMessage(chatId, text, messageThreadId) {
+  return bot.telegram.callApi('sendMessage', {
+    chat_id: chatId,
+    text,
+    message_thread_id: messageThreadId
+  }, { signal: AbortSignal.timeout(BROADCAST_SEND_TIMEOUT_MS) });
+}
+
+async function sendBroadcast(recipients, text, reply) {
+  await reply(`Sending broadcast to ${recipients.length} user${recipients.length === 1 ? '' : 's'}...`);
+
+  let sent = 0;
+  const failedIds = [];
+
+  for (const telegramId of recipients) {
+    try {
+      await sendBroadcastMessage(telegramId, text);
+      sent += 1;
+    } catch (err) {
+      failedIds.push(telegramId);
+      console.error(`Broadcast failed for ${telegramId}:`, err.message);
+    }
+    await delay(60);
+  }
+
+  const failedText = failedIds.length ? `\nFailed IDs: ${failedIds.slice(0, 10).join(', ')}${failedIds.length > 10 ? '...' : ''}` : '';
+  await reply(`Broadcast complete. Sent: ${sent}. Failed: ${failedIds.length}.${failedText}`);
+}
+
 async function broadcastCommand(ctx) {
   if (!isAdmin(ctx)) return ctx.reply('❌ Unauthorized.');
 
@@ -1526,34 +1595,32 @@ async function broadcastCommand(ctx) {
   if (!text) return ctx.reply('Usage: /broadcast <message>');
   if (text.length > 4000) return ctx.reply('Broadcast message is too long. Keep it under 4000 characters.');
 
+  const threadId = ctx.message.is_topic_message ? ctx.message.message_thread_id : undefined;
+  const reply = (message) => sendBroadcastMessage(ctx.chat.id, message, threadId).catch((err) => {
+    console.error('Could not send broadcast status:', err.message);
+  });
+
+  try {
+    if (!claimBroadcast(ctx)) return;
+  } catch (err) {
+    console.error('Could not save broadcast receipt:', err.message);
+    return reply('Broadcast could not start. Please try again.');
+  }
+
+  if (broadcastRunning) return reply('A broadcast is already running.');
+
   const recipients = Array.from(new Set(
     telegramUsers()
       .map((user) => normalizeTelegramId(user.telegramId || user.email))
       .filter(Boolean)
   ));
+  if (!recipients.length) return reply('No Telegram users found yet.');
 
-  if (!recipients.length) return ctx.reply('No Telegram users found yet.');
-
-  await ctx.reply(`Sending broadcast to ${recipients.length} user${recipients.length === 1 ? '' : 's'}...`);
-
-  let sent = 0;
-  let failed = 0;
-  const failedIds = [];
-
-  for (const telegramId of recipients) {
-    try {
-      await bot.telegram.sendMessage(telegramId, text);
-      sent += 1;
-      await new Promise((resolve) => setTimeout(resolve, 60));
-    } catch (err) {
-      failed += 1;
-      failedIds.push(telegramId);
-      console.error(`Broadcast failed for ${telegramId}:`, err.message);
-    }
-  }
-
-  const failedText = failedIds.length ? `\nFailed IDs: ${failedIds.slice(0, 10).join(', ')}${failedIds.length > 10 ? '...' : ''}` : '';
-  await ctx.reply(`Broadcast complete. Sent: ${sent}. Failed: ${failed}.${failedText}`);
+  // Let Telegraf acknowledge the update while the broadcast runs in the background.
+  broadcastRunning = true;
+  void sendBroadcast(recipients, text, reply)
+    .catch((err) => console.error('Broadcast stopped:', err.message))
+    .finally(() => { broadcastRunning = false; });
 }
 
 async function findUserCommand(ctx) {
@@ -1625,7 +1692,6 @@ async function adminBalanceHelpCommand(ctx) {
 bot.command('adminbalance', adminBalanceHelpCommand);
 bot.command('tgusers', tgUsersCommand);
 bot.command('finduser', findUserCommand);
-bot.command('broadcast', broadcastCommand);
 bot.command('addbalance', addBalanceCommand);
 bot.command('addcredits', addBalanceCommand);
 bot.command('setbalance', setBalanceCommand);
